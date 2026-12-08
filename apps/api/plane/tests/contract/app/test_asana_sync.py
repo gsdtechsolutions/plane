@@ -73,7 +73,7 @@ def asana_task(gid="111", name="From Asana", **extra):
 def setup(request):
     from plane.db.models import Workspace
 
-    owner = User.objects.create(email=f"asana-owner-{uuid4().hex[:6]}@example.test", username=f"asana-owner-{uuid4().hex[:6]}")
+    owner = User.objects.create(email=f"asana-owner-{uuid4().hex[:6]}@example.com", username=f"asana-owner-{uuid4().hex[:6]}")
     workspace = Workspace.objects.create(name="Asana Sync Test", slug=f"asana-sync-{uuid4().hex[:8]}", owner=owner)
     WorkspaceMember.objects.create(workspace=workspace, member=owner, role=20, is_active=True)
     project = Project.objects.create(name="Sync target", identifier=f"ASYN{uuid4().hex[:4].upper()}", workspace=workspace)
@@ -1291,6 +1291,181 @@ def test_comment_direction_controls_webhook_pull(setup, direction, expected):
     assert issue.state_id == setup.doing.id
     assert IssueComment.objects.filter(issue=issue).count() == expected
     assert setup.client.stories.call_count == expected
+
+
+@pytest.fixture
+def signed_asana_webhook(setup, live_server):
+    import hashlib
+    import hmac
+    import json
+    from urllib.request import Request, urlopen
+
+    from plane.app.asana_sync.webhook import asana_webhook_process
+
+    setup.sync.webhook_secret = "story-webhook-test-secret"
+    setup.sync.save(update_fields=["webhook_secret"])
+
+    def send(events, valid_signature=True):
+        body = json.dumps({"events": events}).encode()
+        signature = hmac.new(
+            setup.sync.webhook_secret.encode(), body, hashlib.sha256
+        ).hexdigest()
+        request = Request(
+            f"{live_server.url}/api/asana-sync/webhook/{setup.sync.id}/",
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "X-Hook-Signature": signature if valid_signature else "invalid",
+            },
+        )
+        with patch("plane.app.asana_sync.webhook.AsanaClient", return_value=setup.client), patch.object(
+            asana_webhook_process, "delay", side_effect=asana_webhook_process.run
+        ) as dispatch:
+            with urlopen(request, timeout=10) as response:
+                assert response.status == 200
+        return dispatch
+
+    return send
+
+
+@pytest.mark.parametrize("direction, expected", [("both", 1), ("asana_to_plane", 1), ("off", 0)])
+@pytest.mark.parametrize("include_task_event", [False, True])
+def test_story_webhook_imports_comment_on_unchanged_task(
+    setup, signed_asana_webhook, direction, expected, include_task_event
+):
+    setup.sync.comment_sync_direction = direction
+    setup.sync.save(update_fields=["comment_sync_direction"])
+    engine = AsanaSyncEngine(setup.sync, setup.client)
+    assert engine.pull_task_by_gid("111")
+    link = AsanaTaskLink.objects.get(sync=setup.sync, asana_task_gid="111")
+    original_modified = link.asana_modified_at
+    setup.client.task = Mock(return_value=asana_task())
+    assert not engine.pull_task_by_gid("111")
+    setup.client.task.reset_mock()
+    setup.client.stories = Mock(return_value=[
+        {"gid": "story-webhook", "resource_subtype": "comment_added", "text": "New Asana comment"},
+    ])
+    events = [{
+        "resource": {"gid": "story-webhook", "resource_type": "story"},
+        "parent": {"gid": "111", "resource_type": "task"},
+        "action": "added",
+    }]
+    if include_task_event:
+        events.append({"type": "task", "resource": {"gid": "111"}, "action": "changed"})
+
+    dispatch = signed_asana_webhook(events * 2)
+    comments = IssueComment.objects.filter(issue=link.issue)
+    assert comments.count() == expected
+    dispatch.assert_called_once()
+    assert setup.client.stories.call_count == expected
+    assert setup.client.task.call_count == int(include_task_event)
+    if expected:
+        comment = comments.get()
+        assert "New Asana comment" in comment.comment_html
+        assert comment.external_id == "story-webhook"
+        assert AsanaCommentLink.objects.filter(task_link=link, issue_comment=comment).count() == 1
+
+    signed_asana_webhook(events)
+    assert comments.count() == expected
+    link.refresh_from_db()
+    assert link.asana_modified_at == original_modified
+    assert Issue.objects.filter(project=setup.project).count() == 1
+
+
+@pytest.mark.parametrize("direction", ["both", "asana_to_plane"])
+def test_story_webhook_respects_push_only_direction(setup, signed_asana_webhook, direction):
+    assert AsanaSyncEngine(setup.sync, setup.client).pull_task_by_gid("111")
+    setup.sync.direction = "push"
+    setup.sync.comment_sync_direction = direction
+    setup.sync.save(update_fields=["direction", "comment_sync_direction"])
+    setup.client.stories = Mock(return_value=[
+        {"gid": "push-only-story", "resource_subtype": "comment_added", "text": "Do not import"},
+    ])
+    signed_asana_webhook([{
+        "type": "story",
+        "resource": {"gid": "push-only-story"},
+        "parent": {"gid": "111", "resource_type": "task"},
+        "action": "added",
+    }])
+    setup.client.stories.assert_not_called()
+    assert not IssueComment.objects.filter(project=setup.project).exists()
+
+
+@pytest.mark.parametrize("push_fails", [False, True])
+def test_story_webhook_imports_comment_when_local_issue_is_newer(setup, signed_asana_webhook, push_fails):
+    from plane.app.asana_sync.client import AsanaAPIError
+
+    setup.sync.comment_sync_direction = "asana_to_plane"
+    setup.sync.save(update_fields=["comment_sync_direction"])
+    assert AsanaSyncEngine(setup.sync, setup.client).pull_task_by_gid("111")
+    link = AsanaTaskLink.objects.get(sync=setup.sync, asana_task_gid="111")
+    Issue.objects.filter(id=link.issue_id).update(name="Newer Plane title", updated_at=timezone.now())
+    setup.client.update_task = Mock(
+        wraps=setup.client.update_task,
+        side_effect=AsanaAPIError("Asana unavailable", status_code=503) if push_fails else None,
+    )
+    setup.client.stories = Mock(return_value=[
+        {"gid": "conflict-story", "resource_subtype": "comment_added", "text": "Comment despite conflict"},
+    ])
+    signed_asana_webhook([
+        {"type": "task", "resource": {"gid": "111"}, "action": "changed"},
+        {
+            "resource": {"gid": "conflict-story", "resource_type": "story"},
+            "parent": {"gid": "111", "resource_type": "task"},
+            "action": "added",
+        },
+    ])
+    setup.client.update_task.assert_called_once()
+    comment = IssueComment.objects.get(issue_id=link.issue_id)
+    assert "Comment despite conflict" in comment.comment_html
+    assert AsanaCommentLink.objects.filter(task_link=link, issue_comment=comment).count() == 1
+    link.issue.refresh_from_db()
+    assert link.issue.name == "Newer Plane title"
+
+
+def test_story_webhook_with_changed_task_deduplicates_comments(setup, signed_asana_webhook):
+    setup.client.task = Mock(return_value=asana_task())
+    setup.client.stories = Mock(return_value=[
+        {"gid": "story-webhook", "resource_subtype": "comment_added", "text": "New Asana comment"},
+    ])
+    signed_asana_webhook([
+        {"resource": {"gid": "111", "resource_type": "task"}, "action": "changed"},
+        {
+            "resource": {"gid": "story-webhook", "resource_type": "story"},
+            "parent": {"gid": "111", "resource_type": "task"},
+            "action": "added",
+        },
+    ])
+    assert IssueComment.objects.filter(project=setup.project).count() == 1
+    setup.client.task.assert_called_once_with("111")
+    assert setup.client.stories.call_count == 2
+
+
+@pytest.mark.parametrize("parent", [None, {}, {"gid": "111", "resource_type": "project"}, {"resource_type": "task"}])
+def test_story_webhook_ignores_missing_task_parent(setup, signed_asana_webhook, parent):
+    dispatch = signed_asana_webhook([{
+        "resource": {"gid": "story-webhook", "resource_type": "story"},
+        "parent": parent,
+        "action": "added",
+    }])
+    dispatch.assert_not_called()
+    assert not Issue.objects.filter(project=setup.project).exists()
+
+
+@pytest.mark.parametrize("valid_signature", [True, False])
+def test_story_webhook_never_creates_unlinked_task(setup, signed_asana_webhook, valid_signature):
+    setup.client.task = Mock(return_value=asana_task())
+    setup.client.stories = Mock(return_value=[])
+    dispatch = signed_asana_webhook([{
+        "resource": {"gid": "story-webhook", "resource_type": "story"},
+        "parent": {"gid": "111", "resource_type": "task"},
+        "action": "added",
+    }], valid_signature=valid_signature)
+    assert dispatch.call_count == int(valid_signature)
+    setup.client.task.assert_not_called()
+    setup.client.stories.assert_not_called()
+    assert not AsanaTaskLink.objects.filter(sync=setup.sync).exists()
+    assert not Issue.objects.filter(project=setup.project).exists()
 
 
 @pytest.mark.parametrize("direction, expected", [("both", 1), ("asana_to_plane", 0), ("off", 0)])
