@@ -44,7 +44,7 @@ export interface TAsanaProjectSync {
   asana_project_name: string;
   direction: "pull" | "push" | "bidirectional";
   sync_subtasks: boolean;
-  sync_comments: boolean;
+  comment_sync_direction: "both" | "asana_to_plane" | "off";
   state_map: Record<string, { state_id?: string; name?: string }>;
   default_state_id: string | null;
   label_map: Record<string, string>;
@@ -78,7 +78,7 @@ export interface TAsanaWorkspaceSync {
   asana_project_name: string;
   direction: TAsanaProjectSync["direction"];
   sync_subtasks: boolean;
-  sync_comments: boolean;
+  comment_sync_direction: TAsanaProjectSync["comment_sync_direction"];
   webhook_configured: boolean;
   initial_sync_done: boolean;
   last_synced_at: string | null;
@@ -243,6 +243,7 @@ export class AsanaSyncService extends APIService {
       asana_project_gid: string;
       asana_project_name?: string;
       direction: TAsanaProjectSync["direction"];
+      comment_sync_direction?: TAsanaProjectSync["comment_sync_direction"];
       default_state_id?: string | null;
     }
   ): Promise<TAsanaProjectSync> {
@@ -269,7 +270,7 @@ export class AsanaSyncService extends APIService {
       direction: TAsanaProjectSync["direction"];
       default_state_id?: string | null;
       sync_subtasks?: boolean;
-      sync_comments?: boolean;
+      comment_sync_direction?: TAsanaProjectSync["comment_sync_direction"];
     }
   ): Promise<TAsanaProjectSync> {
     return this.post(`/api/workspaces/${workspaceSlug}/projects/${projectId}/asana-sync/`, data)
@@ -283,7 +284,7 @@ export class AsanaSyncService extends APIService {
     workspaceSlug: string,
     projectId: string,
     syncId: string,
-    data: Partial<Pick<TAsanaProjectSync, "direction" | "is_active" | "default_state_id" | "sync_subtasks" | "sync_comments">>
+    data: Partial<Pick<TAsanaProjectSync, "direction" | "is_active" | "default_state_id" | "sync_subtasks" | "comment_sync_direction">>
   ): Promise<TAsanaProjectSync> {
     return this.patch(`/api/workspaces/${workspaceSlug}/projects/${projectId}/asana-sync/${syncId}/`, data)
       .then((response) => response?.data)

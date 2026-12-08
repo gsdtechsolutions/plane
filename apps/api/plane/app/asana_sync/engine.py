@@ -890,8 +890,7 @@ class AsanaSyncEngine:
             # Assignee mirror (pull): Asana's assignee lands in the property.
             self._set_assignee_property(issue, assignee_raw)
 
-            if self.sync.sync_comments:
-                self._pull_comments(link, task_gid)
+            self._pull_comments(link, task_gid)
             return True
         except AsanaAuthError:
             self._pass_had_errors = True
@@ -1037,8 +1036,7 @@ class AsanaSyncEngine:
         link.save(update_fields=["plane_synced_at", "updated_at"])
         self._pushed_task_gids = getattr(self, "_pushed_task_gids", set()) | {task["gid"]}
         self._log("push", "task", task["gid"], str(issue.id), message="Created Asana task from issue")
-        if self.sync.sync_comments:
-            self._push_comments(link)
+        self._push_comments(link)
         return True
 
     def _push_linked_issue(self, link: AsanaTaskLink, remote_task: Optional[dict] = None) -> bool:
@@ -1082,8 +1080,7 @@ class AsanaSyncEngine:
         self._pushed_task_gids = getattr(self, "_pushed_task_gids", set()) | {link.asana_task_gid}
         link.save(update_fields=["asana_modified_at", "plane_synced_at", "updated_at"])
         self._log("push", "task", link.asana_task_gid, str(issue.id), message="Updated Asana task from issue")
-        if self.sync.sync_comments:
-            self._push_comments(link)
+        self._push_comments(link)
         return True
 
     def _task_payload(self, issue: Issue) -> dict:
@@ -1148,6 +1145,11 @@ class AsanaSyncEngine:
     # ------------------------------------------------------------------ comments
 
     def _pull_comments(self, link: AsanaTaskLink, task_gid: str) -> None:
+        if self.sync.comment_sync_direction not in (
+            AsanaProjectSync.CommentSyncDirection.BOTH,
+            AsanaProjectSync.CommentSyncDirection.ASANA_TO_PLANE,
+        ):
+            return
         try:
             stories = self.client.stories(task_gid)
         except AsanaAPIError as exc:
@@ -1187,6 +1189,8 @@ class AsanaSyncEngine:
             self._log("pull", "comment", story_gid, str(link.issue_id), message="Pulled Asana comment")
 
     def _push_comments(self, link: AsanaTaskLink) -> None:
+        if self.sync.comment_sync_direction != AsanaProjectSync.CommentSyncDirection.BOTH:
+            return
         comments = (
             IssueComment.objects.filter(issue=link.issue, deleted_at__isnull=True)
             .exclude(external_source__startswith="asana:")

@@ -203,6 +203,7 @@ class AsanaProjectSyncViewSet(_AsanaAccessMixin, BaseViewSet):
 
     serializer_class = AsanaProjectSyncSerializer
     model = AsanaProjectSync
+    lookup_url_kwarg = "sync_id"
 
     def get_permissions(self):
         from rest_framework.permissions import BasePermission
@@ -324,7 +325,7 @@ class AsanaWorkspaceSyncListEndpoint(_AsanaAccessMixin, BaseAPIView):
                 "asana_project_name": sync.asana_project_name,
                 "direction": sync.direction,
                 "sync_subtasks": sync.sync_subtasks,
-                "sync_comments": sync.sync_comments,
+                "comment_sync_direction": sync.comment_sync_direction,
                 "webhook_configured": sync.webhook_configured,
                 "initial_sync_done": sync.initial_sync_done,
                 "last_synced_at": sync.last_synced_at,
