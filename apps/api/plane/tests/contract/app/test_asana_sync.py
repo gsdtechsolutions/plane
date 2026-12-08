@@ -11,7 +11,7 @@ mark: contract + django_db(transaction=True) per the automations suite shape.
 
 from datetime import timezone as dt_tz
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import pytest
@@ -234,6 +234,25 @@ def test_pull_comments_creates_system_comments_with_links(setup):
     assert comments.first().actor_id is None
     assert comments.first().external_source.startswith("asana:")
     assert AsanaCommentLink.objects.filter(task_link__asana_task_gid="111", asana_story_gid="s1").exists()
+
+
+@pytest.mark.parametrize("direction, expected", [("both", 1), ("asana_to_plane", 1), ("off", 0)])
+@pytest.mark.parametrize("incremental", [False, True])
+def test_comment_direction_controls_full_pull(setup, direction, expected, incremental):
+    setup.sync.comment_sync_direction = direction
+    setup.sync.initial_sync_done = incremental
+    setup.sync.last_synced_at = timezone.now() if incremental else None
+    setup.client.tasks = Mock(return_value=[asana_task()])
+    setup.client.stories = lambda task_gid: [
+        {"gid": "direction-story", "resource_subtype": "comment_added", "text": "Remote comment"},
+    ]
+    assert AsanaSyncEngine(setup.sync, setup.client).pull_full() == 1
+    issue = Issue.objects.get(project=setup.project)
+    assert issue.name == "From Asana"
+    assert issue.state_id == setup.doing.id
+    assert IssueComment.objects.filter(issue=issue).count() == expected
+    assert AsanaCommentLink.objects.filter(task_link__sync=setup.sync).count() == expected
+    assert (setup.client.tasks.call_args.kwargs["modified_since"] is not None) is incremental
 
 
 def test_pull_comment_redelivery_is_idempotent(setup):
@@ -1254,3 +1273,220 @@ def test_options_sync_never_rewrites_existing_names(setup):
     by_id = {o["id"]: o["name"] for o in prop.settings_json["options"]}
     assert by_id[f"member:{setup.owner.id}"] == "Clauber O."  # rename preserved
     assert by_id["label:new-person"] == "Asana user"  # unknown label name defaults
+
+
+@pytest.mark.parametrize("direction, expected", [("both", 1), ("asana_to_plane", 1), ("off", 0)])
+def test_comment_direction_controls_webhook_pull(setup, direction, expected):
+    from plane.app.asana_sync.webhook import asana_webhook_process
+
+    setup.sync.comment_sync_direction = direction
+    setup.sync.save(update_fields=["comment_sync_direction"])
+    setup.client.stories = Mock(return_value=[
+        {"gid": "webhook-story", "resource_subtype": "comment_added", "text": "Event comment"},
+    ])
+    with patch("plane.app.asana_sync.webhook.AsanaClient", return_value=setup.client):
+        result = asana_webhook_process.run(str(setup.sync.id), ["111"])
+    assert result == 1
+    issue = Issue.objects.get(project=setup.project)
+    assert issue.state_id == setup.doing.id
+    assert IssueComment.objects.filter(issue=issue).count() == expected
+    assert setup.client.stories.call_count == expected
+
+
+@pytest.mark.parametrize("direction, expected", [("both", 1), ("asana_to_plane", 0), ("off", 0)])
+@pytest.mark.parametrize("entry", ["new", "linked", "full", "retry", "assignee"])
+def test_comment_direction_controls_push_without_changing_fields(setup, direction, expected, entry):
+    from plane.app.asana_sync.tasks import asana_sync_push_issue
+
+    setup.sync.comment_sync_direction = direction
+    setup.sync.save(update_fields=["comment_sync_direction"])
+    issue = Issue.objects.create(
+        project=setup.project, name="Plane update", state=setup.doing,
+        description_html="<p>Still synced</p>", priority="high",
+    )
+    if entry != "new":
+        AsanaTaskLink.objects.create(
+            project=setup.project, sync=setup.sync, issue=issue, asana_task_gid="111",
+        )
+    comment = IssueComment.objects.create(
+        project=setup.project, issue=issue, actor=setup.owner,
+        comment_html="<p>Plane comment</p>", access="EXTERNAL",
+    )
+    setup.client.create_story = Mock(return_value={"gid": "outbound-story"})
+    setup.client.create_task = Mock(wraps=setup.client.create_task)
+    setup.client.update_task = Mock(wraps=setup.client.update_task)
+    engine = AsanaSyncEngine(setup.sync, setup.client)
+    if entry == "full":
+        assert engine.push_full() == 1
+    elif entry == "retry":
+        with patch("plane.app.asana_sync.client.AsanaClient", return_value=setup.client):
+            assert asana_sync_push_issue.run(str(setup.sync.id), str(issue.id)) is True
+    elif entry == "assignee":
+        assert engine.push_assignee_change(issue) is True
+    else:
+        assert engine.push_issue(issue) is True
+    writer = setup.client.create_task if entry == "new" else setup.client.update_task
+    assert writer.call_count == 1
+    payload = writer.call_args.args[1]
+    assert payload["name"] == "Plane update"
+    assert payload["completed"] is False
+    assert setup.client.create_story.call_count == expected
+    if expected:
+        setup.client.create_story.assert_called_once_with("555" if entry == "new" else "111", "Plane comment")
+    assert AsanaCommentLink.objects.filter(issue_comment=comment).count() == expected
+
+
+@pytest.mark.parametrize("direction, expected", [("both", 1), ("asana_to_plane", 0), ("off", 0)])
+def test_comment_direction_controls_manual_full_resync(setup, direction, expected):
+    setup.sync.comment_sync_direction = direction
+    setup.sync.initial_sync_done = False
+    setup.sync.last_synced_at = None
+    setup.sync.save(update_fields=["comment_sync_direction", "initial_sync_done", "last_synced_at"])
+    IssueComment.objects.create(
+        project=setup.project,
+        issue=Issue.objects.create(project=setup.project, name="Backfill", state=setup.doing),
+        actor=setup.owner, comment_html="<p>Backfill comment</p>", access="EXTERNAL",
+    )
+    setup.client.create_story = Mock(return_value={"gid": "backfill-story"})
+    with patch("plane.app.asana_sync.engine.AsanaClient", return_value=setup.client):
+        result = run_sync_pass(setup.sync.id)
+    assert result["error"] is None
+    assert result["pushed"] == 1
+    assert setup.client.create_story.call_count == expected
+    assert AsanaTaskLink.objects.filter(sync=setup.sync).count() == 1
+
+
+@pytest.mark.parametrize(
+    "payload, expected",
+    [
+        ({}, "both"),
+        ({"comment_sync_direction": "both"}, "both"),
+        ({"comment_sync_direction": "asana_to_plane"}, "asana_to_plane"),
+        ({"comment_sync_direction": "off"}, "off"),
+        ({"sync_comments": True}, "both"),
+        ({"sync_comments": False}, "off"),
+        ({"comment_sync_direction": "asana_to_plane", "sync_comments": False}, "asana_to_plane"),
+    ],
+)
+def test_comment_direction_serializer_create(setup, payload, expected):
+    from plane.app.asana_sync.serializers import AsanaProjectSyncSerializer
+
+    serializer = AsanaProjectSyncSerializer(data={
+        "connection": str(setup.connection.id), "asana_project_gid": "1" * 16, **payload,
+    })
+    assert serializer.is_valid(), serializer.errors
+    sync = serializer.save(project=setup.project, workspace=setup.workspace)
+    sync.refresh_from_db()
+    assert sync.comment_sync_direction == expected
+    assert serializer.data["comment_sync_direction"] == expected
+    assert "sync_comments" not in serializer.data
+
+
+@pytest.mark.parametrize(
+    "payload, expected",
+    [
+        ({"comment_sync_direction": "asana_to_plane"}, "asana_to_plane"),
+        ({"sync_comments": False}, "off"),
+        ({"sync_comments": True}, "both"),
+        ({"is_active": False}, "asana_to_plane"),
+    ],
+)
+def test_comment_direction_serializer_partial_update(setup, payload, expected):
+    from plane.app.asana_sync.serializers import AsanaProjectSyncSerializer
+
+    setup.sync.comment_sync_direction = "asana_to_plane"
+    setup.sync.save(update_fields=["comment_sync_direction"])
+    serializer = AsanaProjectSyncSerializer(setup.sync, data=payload, partial=True)
+    assert serializer.is_valid(), serializer.errors
+    serializer.save()
+    setup.sync.refresh_from_db()
+    assert setup.sync.comment_sync_direction == expected
+    assert serializer.data["comment_sync_direction"] == expected
+
+
+@pytest.mark.parametrize(
+    "payload, field",
+    [
+        ({"comment_sync_direction": "plane_to_asana"}, "comment_sync_direction"),
+        ({"comment_sync_direction": ""}, "comment_sync_direction"),
+        ({"comment_sync_direction": None}, "comment_sync_direction"),
+        ({"sync_comments": "invalid"}, "sync_comments"),
+        ({"sync_comments": None}, "sync_comments"),
+    ],
+)
+def test_comment_direction_serializer_rejects_invalid_input(setup, payload, field):
+    from plane.app.asana_sync.serializers import AsanaProjectSyncSerializer
+
+    serializer = AsanaProjectSyncSerializer(setup.sync, data=payload, partial=True)
+    assert not serializer.is_valid()
+    assert field in serializer.errors
+
+
+def test_comment_direction_api_patch_and_workspace_list(setup):
+    from rest_framework.test import APIClient
+
+    client = APIClient()
+    client.force_authenticate(user=setup.owner)
+    project_url = (
+        f"/api/workspaces/{setup.workspace.slug}/projects/{setup.project.id}/asana-sync/{setup.sync.id}/"
+    )
+    workspace_url = f"/api/workspaces/{setup.workspace.slug}/asana-sync/syncs/"
+    for payload, expected in [
+        ({"comment_sync_direction": "asana_to_plane"}, "asana_to_plane"),
+        ({"sync_comments": False}, "off"),
+        ({"sync_comments": True}, "both"),
+    ]:
+        response = client.patch(project_url, payload, format="json")
+        assert response.status_code == 200, response.data
+        assert response.data["comment_sync_direction"] == expected
+        assert "sync_comments" not in response.data
+        listing = client.get(workspace_url)
+        assert listing.status_code == 200, listing.data
+        row = next(row for row in listing.data if row["id"] == str(setup.sync.id))
+        assert row["comment_sync_direction"] == expected
+        assert "sync_comments" not in row
+        setup.sync.refresh_from_db()
+        assert setup.sync.direction == "bidirectional"
+        assert setup.sync.sync_subtasks is True
+        assert setup.sync.state_map == {"777": {"state_id": str(setup.doing.id), "name": "Doing"}}
+
+
+def test_comment_direction_migration_preserves_existing_flags(setup, django_db_use_migrations):
+    if not django_db_use_migrations:
+        pytest.skip("Run with --migrations to exercise the historical schema.")
+
+    from django.db import connection
+    from django.db.migrations.executor import MigrationExecutor
+
+    old = [("db", "0192_slack_agent_job_web_origin")]
+    new = [("db", "0193_asana_comment_sync_direction")]
+    executor = MigrationExecutor(connection)
+    try:
+        executor.migrate(old)
+        legacy = executor.loader.project_state(old).apps.get_model("db", "AsanaProjectSync")
+        enabled_id = setup.sync.id
+        disabled = legacy.objects.create(
+            project_id=setup.project.id, workspace_id=setup.workspace.id,
+            connection_id=setup.connection.id, asana_project_gid="23456",
+            sync_comments=False, is_active=False,
+        )
+        deleted = legacy.objects.create(
+            project_id=setup.project.id, workspace_id=setup.workspace.id,
+            connection_id=setup.connection.id, asana_project_gid="34567",
+            sync_comments=False, deleted_at=timezone.now(),
+        )
+        executor = MigrationExecutor(connection)
+        executor.migrate(new)
+        migrated = executor.loader.project_state(new).apps.get_model("db", "AsanaProjectSync")
+        assert migrated.objects.get(id=enabled_id).comment_sync_direction == "both"
+        assert migrated.objects.get(id=disabled.id).comment_sync_direction == "off"
+        assert migrated.objects.get(id=deleted.id).comment_sync_direction == "off"
+        migrated.objects.filter(id=enabled_id).update(comment_sync_direction="asana_to_plane")
+        executor = MigrationExecutor(connection)
+        executor.migrate(old)
+        restored = executor.loader.project_state(old).apps.get_model("db", "AsanaProjectSync")
+        assert restored.objects.get(id=enabled_id).sync_comments is True
+        assert restored.objects.get(id=disabled.id).sync_comments is False
+        assert restored.objects.get(id=deleted.id).sync_comments is False
+    finally:
+        MigrationExecutor(connection).migrate(new)

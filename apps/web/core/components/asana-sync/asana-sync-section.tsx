@@ -87,6 +87,8 @@ function AsanaSyncSectionBase({ workspaceSlug }: { workspaceSlug: string }) {
   const [planeProjectId, setPlaneProjectId] = useState("");
   const [asanaProjectGid, setAsanaProjectGid] = useState("");
   const [direction, setDirection] = useState<TDirection>("bidirectional");
+  const [commentSyncDirection, setCommentSyncDirection] = useState<TAsanaWorkspaceSync["comment_sync_direction"]>("both");
+  const [savingCommentSync, setSavingCommentSync] = useState(false);
   const [defaultStateId, setDefaultStateId] = useState("");
   const [mapping, setMapping] = useState(false);
 
@@ -192,6 +194,7 @@ function AsanaSyncSectionBase({ workspaceSlug }: { workspaceSlug: string }) {
         asana_project_gid: asanaProjectGid,
         asana_project_name: selectedRemoteProject?.name ?? "",
         direction,
+        comment_sync_direction: commentSyncDirection,
         default_state_id: defaultStateId || null,
       });
       setPlaneProjectId("");
@@ -205,9 +208,26 @@ function AsanaSyncSectionBase({ workspaceSlug }: { workspaceSlug: string }) {
       setMapping(false);
     }
   }, [
-    workspaceSlug, activeConnection, planeProjectId, asanaProjectGid, direction, defaultStateId,
+    workspaceSlug, activeConnection, planeProjectId, asanaProjectGid, direction, commentSyncDirection, defaultStateId,
     selectedRemoteProject, mutateSyncs, toast,
   ]);
+
+  const handleCommentSyncChange = useCallback(
+    async (sync: TAsanaWorkspaceSync, value: TAsanaWorkspaceSync["comment_sync_direction"]) => {
+      setSavingCommentSync(true);
+      try {
+        await asanaSyncService.updateProjectSync(workspaceSlug, sync.project_id, sync.id, {
+          comment_sync_direction: value,
+        });
+        await mutateSyncs();
+      } catch {
+        toast("error", "asana_sync.toasts.error_title");
+      } finally {
+        setSavingCommentSync(false);
+      }
+    },
+    [workspaceSlug, mutateSyncs, toast]
+  );
 
   const handleRunNow = useCallback(
     async (syncId: string) => {
@@ -452,6 +472,19 @@ function AsanaSyncSectionBase({ workspaceSlug }: { workspaceSlug: string }) {
               ))}
             </select>
           </div>
+          <label className="mt-3 block text-xs font-medium" htmlFor="asana-comment-sync">
+            {t("asana_sync.comment_sync")}
+          </label>
+          <select
+            id="asana-comment-sync"
+            className={`${selectClass} mt-1`}
+            value={commentSyncDirection}
+            onChange={(e) => setCommentSyncDirection(e.target.value as TAsanaWorkspaceSync["comment_sync_direction"])}
+          >
+            <option value="both">{t("asana_sync.comment_sync_both")}</option>
+            <option value="asana_to_plane">{t("asana_sync.comment_sync_asana_to_plane")}</option>
+            <option value="off">{t("asana_sync.comment_sync_off")}</option>
+          </select>
           <p className="mt-2 text-xs text-custom-text-300">{t("asana_sync.section_state_hint")}</p>
           <button
             type="button"
@@ -475,6 +508,22 @@ function AsanaSyncSectionBase({ workspaceSlug }: { workspaceSlug: string }) {
               <span className="font-medium">{sync.asana_project_name || sync.asana_project_gid}</span>
               <span className="text-custom-text-300">→ {sync.project_name}</span>
               <span className="rounded bg-custom-background-80 px-1.5 py-0.5 text-[11px]">{sync.direction}</span>
+              <label className="flex items-center gap-2 text-xs" htmlFor={`asana-comment-sync-${sync.id}`}>
+                {t("asana_sync.comment_sync")}
+                <select
+                  id={`asana-comment-sync-${sync.id}`}
+                  className={selectClass}
+                  value={sync.comment_sync_direction}
+                  disabled={savingCommentSync}
+                  onChange={(e) =>
+                    handleCommentSyncChange(sync, e.target.value as TAsanaWorkspaceSync["comment_sync_direction"])
+                  }
+                >
+                  <option value="both">{t("asana_sync.comment_sync_both")}</option>
+                  <option value="asana_to_plane">{t("asana_sync.comment_sync_asana_to_plane")}</option>
+                  <option value="off">{t("asana_sync.comment_sync_off")}</option>
+                </select>
+              </label>
               {sync.webhook_configured && (
                 <span className="rounded bg-green-500/10 px-1.5 py-0.5 text-[11px] font-medium text-green-600">
                   {t("asana_sync.webhook_enabled")}

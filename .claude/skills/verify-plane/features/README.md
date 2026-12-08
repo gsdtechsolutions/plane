@@ -33,3 +33,4 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Instance admin](./instance-admin.md) covers god-mode sign-in and the shorter admin session.
 - [Workspace home](./workspace-home.md) covers landing on the workspace after sign-in and deep-link reloads.
 - [Work items](./work-items.md) covers creating a project and a work item and seeing it in the list.
+- [Asana sync](./asana-sync.md) covers per-project comment direction, API compatibility, engine gates, and migration mapping.

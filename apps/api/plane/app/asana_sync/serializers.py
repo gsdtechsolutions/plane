@@ -70,6 +70,8 @@ class AsanaConnectionSerializer(serializers.ModelSerializer):
 
 
 class AsanaProjectSyncSerializer(serializers.ModelSerializer):
+    sync_comments = serializers.BooleanField(write_only=True, required=False)
+
     class Meta:
         model = AsanaProjectSync
         fields = [
@@ -79,6 +81,7 @@ class AsanaProjectSyncSerializer(serializers.ModelSerializer):
             "asana_project_name",
             "direction",
             "sync_subtasks",
+            "comment_sync_direction",
             "sync_comments",
             "state_map",
             "default_state_id",
@@ -119,6 +122,13 @@ class AsanaProjectSyncSerializer(serializers.ModelSerializer):
         return value
 
     def validate(self, attrs):
+        legacy_comments = attrs.pop("sync_comments", None)
+        if "comment_sync_direction" not in attrs and legacy_comments is not None:
+            attrs["comment_sync_direction"] = (
+                AsanaProjectSync.CommentSyncDirection.BOTH
+                if legacy_comments
+                else AsanaProjectSync.CommentSyncDirection.OFF
+            )
         connection = attrs.get("connection")
         if connection is not None and self.context.get("workspace_id"):
             if str(connection.workspace_id) != str(self.context["workspace_id"]):

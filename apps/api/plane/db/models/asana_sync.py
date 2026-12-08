@@ -71,7 +71,6 @@ class AsanaProjectSync(ProjectBaseModel):
         asana_project_name (str): Display name captured at map time.
         direction (str): "pull", "push" or "bidirectional".
         sync_subtasks (bool): Mirror Asana subtasks as sub-issues (and back).
-        sync_comments (bool): Mirror task stories (comments) as issue comments (and back).
         state_map (dict): Asana section gid -> {"state_id": uuid, "group": str} fallback
             used when a task has no section or an unmapped section.
         default_state_id (uuid): State used for tasks without a mapped section.
@@ -85,6 +84,11 @@ class AsanaProjectSync(ProjectBaseModel):
         last_synced_at (datetime): Start timestamp of the last completed engine pass.
         is_active (bool): Per-sync kill-switch.
     """
+
+    class CommentSyncDirection(models.TextChoices):
+        BOTH = "both", "Both ways"
+        ASANA_TO_PLANE = "asana_to_plane", "Asana to Plane only"
+        OFF = "off", "Off"
 
     DIRECTION_CHOICES = [
         ("pull", "Pull from Asana"),
@@ -106,7 +110,9 @@ class AsanaProjectSync(ProjectBaseModel):
     asana_project_name = models.CharField(max_length=255, blank=True, default="")
     direction = models.CharField(max_length=20, choices=DIRECTION_CHOICES, default="bidirectional")
     sync_subtasks = models.BooleanField(default=True)
-    sync_comments = models.BooleanField(default=True)
+    comment_sync_direction = models.CharField(
+        max_length=20, choices=CommentSyncDirection.choices, default=CommentSyncDirection.BOTH
+    )
     state_map = models.JSONField(default=dict)
     default_state_id = models.UUIDField(null=True, blank=True)
     label_map = models.JSONField(default=dict)
