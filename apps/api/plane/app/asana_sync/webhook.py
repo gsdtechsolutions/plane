@@ -31,15 +31,16 @@ from rest_framework.views import APIView
 from plane.app.asana_sync.engine import AsanaSyncEngine
 from plane.app.asana_sync.client import AsanaClient
 from plane.app.asana_sync.crypto import decrypt_token
-from plane.db.models import AsanaProjectSync
+from plane.db.models import AsanaProjectSync, AsanaTaskLink
 from plane.utils.exception_logger import log_exception
 
 logger = logging.getLogger(__name__)
 
 
 @shared_task
-def asana_webhook_process(sync_id: str, task_gids: list[str]):
-    """Targeted pulls for webhook-announced tasks (bounded, retried by celery)."""
+def asana_webhook_process(
+    sync_id: str, task_gids: list[str], comment_task_gids: list[str] | None = None
+):
     sync = (
         AsanaProjectSync.objects.select_related("connection", "project")
         .filter(id=sync_id, is_active=True, connection__is_active=True, deleted_at__isnull=True)
@@ -53,11 +54,26 @@ def asana_webhook_process(sync_id: str, task_gids: list[str]):
         return "token unavailable"
     client = AsanaClient(token)
     engine = AsanaSyncEngine(sync, client)
+    comment_gids = set(comment_task_gids or [])
     processed = 0
-    for task_gid in task_gids[:50]:
+    for task_gid in list(dict.fromkeys(task_gids))[:50]:
         try:
             if engine.pull_task_by_gid(task_gid):
                 processed += 1
+        except Exception:
+            log_exception(traceback.format_exc())
+    if sync.direction == "push":
+        return processed
+    for task_gid in sorted(comment_gids)[:50]:
+        try:
+            link = AsanaTaskLink.objects.select_related("issue").filter(
+                sync=sync,
+                asana_task_gid=task_gid,
+                deleted_at__isnull=True,
+                issue__deleted_at__isnull=True,
+            ).first()
+            if link:
+                engine._pull_comments(link, task_gid)
         except Exception:
             log_exception(traceback.format_exc())
     return processed
@@ -105,15 +121,20 @@ class AsanaWebhookEndpoint(APIView):
         except (ValueError, UnicodeDecodeError):
             return HttpResponse(status=status.HTTP_200_OK)
 
-        task_gids = []
+        task_gids = set()
+        comment_task_gids = set()
         for event in payload.get("events") or []:
-            if event.get("type") != "task":
-                continue
             resource = event.get("resource") or {}
-            gid = resource.get("gid")
-            if gid:
-                task_gids.append(gid)
+            resource_type = resource.get("resource_type") or event.get("type")
+            if resource_type == "task":
+                gid = resource.get("gid")
+                if gid:
+                    task_gids.add(gid)
+            elif resource_type == "story":
+                parent = event.get("parent") or {}
+                if parent.get("resource_type") == "task" and parent.get("gid"):
+                    comment_task_gids.add(parent["gid"])
 
-        if task_gids:
-            asana_webhook_process.delay(str(sync_id), task_gids)
+        if task_gids or comment_task_gids:
+            asana_webhook_process.delay(str(sync_id), sorted(task_gids), sorted(comment_task_gids))
         return HttpResponse(status=status.HTTP_200_OK)
