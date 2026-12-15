@@ -176,20 +176,21 @@ class CustomPropertyReorderEndpoint(BaseAPIView):
         return Response(serializer.data, status=status.HTTP_200_OK)
 
 
+def active_properties(slug, project_id):
+    return list(
+        CustomProperty.objects.filter(
+            workspace__slug=slug,
+            project_id=project_id,
+            is_active=True,
+            deleted_at__isnull=True,
+        ).order_by("sort_order", "created_at")
+    )
+
+
 class IssueCustomPropertyValuesEndpoint(BaseAPIView):
     """GET/PUT the typed custom property values of one issue."""
 
     permission_classes = [IssueCustomPropertyValuePermission]
-
-    def _active_properties(self, slug, project_id):
-        return list(
-            CustomProperty.objects.filter(
-                workspace__slug=slug,
-                project_id=project_id,
-                is_active=True,
-                deleted_at__isnull=True,
-            ).order_by("sort_order", "created_at")
-        )
 
     def _build_response(self, slug, project_id, issue_id, properties):
         rows = {
@@ -213,7 +214,7 @@ class IssueCustomPropertyValuesEndpoint(BaseAPIView):
             project_id=project_id,
             workspace__slug=slug,
         )
-        properties = self._active_properties(slug, project_id)
+        properties = active_properties(slug, project_id)
         return Response(self._build_response(slug, project_id, issue.id, properties), status=status.HTTP_200_OK)
 
     @transaction.atomic
@@ -236,7 +237,7 @@ class IssueCustomPropertyValuesEndpoint(BaseAPIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        properties = self._active_properties(slug, project_id)
+        properties = active_properties(slug, project_id)
         properties_by_id = {str(prop.id): prop for prop in properties}
 
         # Validate all keys up front: unknown or inactive ids are rejected.
